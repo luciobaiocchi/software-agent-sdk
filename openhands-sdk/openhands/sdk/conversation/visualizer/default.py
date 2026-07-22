@@ -283,6 +283,10 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
         self._console = _create_console()
         self._skip_user_messages = skip_user_messages
         self._highlight_patterns = highlight_regex or {}
+        # Response id of the last ActionEvent rendered with metrics. Parallel
+        # tool calls share one llm_response_id, so only the first event of a
+        # batch is its primary; see ``_is_batch_primary``.
+        self._last_action_response_id: str | None = None
 
     def on_event(self, event: Event) -> None:
         """Main event handler that displays events with Rich formatting."""
@@ -355,8 +359,15 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
         # Resolve color (may be a string or callable)
         title_color = config.color(event) if callable(config.color) else config.color
 
-        # Build subtitle if needed
-        subtitle = self._format_metrics_subtitle(event) if config.show_metrics else None
+        # Build subtitle if needed. Siblings of a parallel tool-call batch fall
+        # back to totals-only so the shared per-request usage isn't repeated.
+        subtitle = (
+            self._format_metrics_subtitle(
+                event, force_totals=not self._claim_batch_primary(event)
+            )
+            if config.show_metrics
+            else None
+        )
 
         return build_event_block(
             content=content,
@@ -399,7 +410,38 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
             None,
         )
 
-    def _format_metrics_subtitle(self, event: Event | None = None) -> str | None:
+    def _claim_batch_primary(self, event: Event | None) -> bool:
+        """Claim per-request metrics for ``event``, returning whether it won.
+
+        NOTE: this is stateful -- it updates ``_last_action_response_id`` -- and
+        must be called exactly once per rendered event, in render order.
+
+        Parallel tool calls all come from one LLM response, so they share a
+        single ``llm_response_id`` and a single per-request ``TokenUsage``.
+        Rendering that usage under every sibling repeats the same numbers and
+        reads as N separate requests (#4189). Only the first event of the batch
+        (the one that "claims" it here) shows the per-request numbers; siblings
+        fall back to totals-only.
+
+        A batch's events are always rendered consecutively (one LLM response
+        emits all its tool calls before the next response exists -- pinned by
+        ``test_batch_action_events_are_emitted_consecutively``), so tracking
+        just the previous ActionEvent's response id is enough to spot siblings:
+        O(1) per event, no scan of the event stream.
+
+        Non-ActionEvents never share a response with a tool-call batch, so they
+        are always their own primary and keep showing per-request numbers.
+        """
+        if not isinstance(event, ActionEvent):
+            return True
+
+        is_primary = event.llm_response_id != self._last_action_response_id
+        self._last_action_response_id = event.llm_response_id
+        return is_primary
+
+    def _format_metrics_subtitle(
+        self, event: Event | None = None, *, force_totals: bool = False
+    ) -> str | None:
         """Format LLM metrics as a visually appealing subtitle string with icons,
         colors, and k/m abbreviations using conversation stats."""
         stats = self.conversation_stats
@@ -430,7 +472,7 @@ class DefaultConversationVisualizer(ConversationVisualizerBase):
         def fmt_rate(rate: float | None) -> str:
             return f"{rate * 100:.2f}%" if rate is not None else "N/A"
 
-        request_usage = self._find_request_usage(event)
+        request_usage = None if force_totals else self._find_request_usage(event)
         if request_usage is not None:
             input_str = (
                 f"↑ input {abbr(request_usage.prompt_tokens or 0)} "
